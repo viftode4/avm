@@ -88,6 +88,9 @@ typedef struct XLayerEncConfig {
   int auxiliary_type;  // LCR_ALPHA_AUX, LCR_DEPTH_AUX, etc. (if AUX_LAYER)
   int view_type;       // VIEW_UNSPECIFIED, VIEW_LEFT, VIEW_RIGHT, etc.
   int view_id;         // lcr_view_id, only written for VIEW_EXPLICIT (-1 = unset)
+  // For an auxiliary alpha xlayer in a MULTISTREAM_ALPHA_ATLAS: the xlayer_id
+  // of the texture xlayer it is the alpha matte of (-1 = not an alpha xlayer).
+  int alpha_for;
   int num_temporal_layers;
   int num_embedded_layers;
   // Color info
@@ -131,6 +134,22 @@ typedef struct XLayerEncConfig {
     int value;
   } codec_controls[MAX_CODEC_CONTROLS];
 } XLayerEncConfig;
+
+// Resolve the LCR view type of embedded layer m: the per-mlayer override if
+// set (>= 0), otherwise the xlayer's view_type.
+static inline int resolve_mlayer_view_type(const XLayerEncConfig *xl, int m) {
+  const int vt = xl->mlayer_sources[m].view_type;
+  return (vt >= 0) ? vt : xl->view_type;
+}
+
+// Resolve the LCR view id of embedded layer m (written only for
+// VIEW_EXPLICIT): the per-mlayer override if set (>= 0), else the xlayer's
+// view_id, else 0.
+static inline int resolve_mlayer_view_id(const XLayerEncConfig *xl, int m) {
+  const int vid = xl->mlayer_sources[m].view_id;
+  if (vid >= 0) return vid;
+  return (xl->view_id >= 0) ? xl->view_id : 0;
+}
 
 // Per operating-point configuration within an OPS set
 typedef struct OperatingPointConfig {
@@ -236,6 +255,7 @@ static inline void xlayer_config_init(MultiXLayerConfig *cfg) {
     cfg->xlayers[i].num_embedded_layers = 1;
     cfg->xlayers[i].view_type = VIEW_UNSPECIFIED;
     cfg->xlayers[i].view_id = -1;
+    cfg->xlayers[i].alpha_for = -1;
     for (int j = 0; j < MAX_NUM_MLAYERS; j++) {
       cfg->xlayers[i].mlayer_sources[j].input_source_idx = -1;
       cfg->xlayers[i].mlayer_sources[j].atlas_pos_x = -1;

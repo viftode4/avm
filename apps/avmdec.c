@@ -29,6 +29,7 @@
 
 #include "avm/avm_decoder.h"
 #include "avm/avmdx.h"
+#include "common/atlas_compose.h"
 #include "avm_ports/avm_timer.h"
 #include "avm_ports/mem_ops.h"
 #include "avm/avm_frame_buffer.h"
@@ -401,7 +402,8 @@ static int raw_read_frame(FILE *infile, uint8_t **buffer, size_t *bytes_read,
 }
 
 static int read_frame(struct AvxDecInputContext *input, uint8_t **buf,
-                      size_t *bytes_in_buffer, size_t *buffer_size) {
+                      size_t *bytes_in_buffer, size_t *buffer_size,
+                      int whole_tu) {
   switch (input->avm_input_ctx->file_type) {
 #if CONFIG_WEBM_IO
     case FILE_TYPE_WEBM:
@@ -415,8 +417,10 @@ static int read_frame(struct AvxDecInputContext *input, uint8_t **buf,
       return ivf_read_frame(input->avm_input_ctx->file, buf, bytes_in_buffer,
                             buffer_size, NULL);
     case FILE_TYPE_OBU:
-      return obudec_read_frame_unit(input->obu_ctx, buf, bytes_in_buffer,
-                                    buffer_size);
+      return whole_tu ? obudec_read_temporal_unit(input->obu_ctx, buf,
+                                                  bytes_in_buffer, buffer_size)
+                      : obudec_read_frame_unit(input->obu_ctx, buf,
+                                               bytes_in_buffer, buffer_size);
     default: return 1;
   }
 }
@@ -706,24 +710,37 @@ static FILE *open_outfile(const char *name) {
 }
 
 // Dynamic composite groups derived from LCR layer properties.
-// Each unique (layer_type, auxiliary_type, view_type) combination
-// produces a separate composite output. Layers within a group must
-// share the same chroma format; mixed chroma forces separate outputs.
-// Mixed bit depth is handled by promoting to the highest bit depth.
+// Each unique (layer_type, auxiliary_type, view_type, view_id) combination
+// produces a separate composite output. The members of a group are embedded
+// layers (an xlayer_id plus an mlayer_id), because the embedded layers of one
+// xlayer can be different views (e.g. a left and a right view). Layers within
+// a group must share the same chroma format; mixed chroma forces separate
+// outputs. Mixed bit depth is handled by promoting to the highest bit depth.
+#define MAX_COMPOSITE_LAYERS (MAX_NUM_XLAYERS * MAX_NUM_MLAYERS)
 typedef struct CompositeGroup {
   int layer_type;      // TEXTURE_LAYER, AUX_LAYER, etc.
   int auxiliary_type;  // only meaningful when layer_type == AUX_LAYER
   int view_type;       // VIEW_UNSPECIFIED, VIEW_CENTER, VIEW_LEFT, etc.
-  int num_xlayers;     // how many xlayers belong to this group
-  int xlayer_ids[MAX_NUM_XLAYERS];      // xlayer_ids in this group
-  int xlayer_indices[MAX_NUM_XLAYERS];  // indices into xlayer_cfg.xlayers[]
-                                        // (-1 if from decoder query)
+  int view_id;         // only meaningful when view_type == VIEW_EXPLICIT
+  int num_layers;      // how many (xlayer, mlayer) layers belong to this group
+  int xlayer_ids[MAX_COMPOSITE_LAYERS];  // xlayer_id of each member
+  int mlayer_ids[MAX_COMPOSITE_LAYERS];  // mlayer_id of each member
+                                         // (-1 = any embedded layer)
+  int xlayer_indices[MAX_COMPOSITE_LAYERS];  // indices into
+                                             // xlayer_cfg.xlayers[]
+                                             // (-1 if from decoder query)
   avm_image_t *canvas;
   FILE *outfile_cg;
   int layers_placed;  // reset each frame
   int frame_count;
   int mixed_chroma;            // 1 if layers have different chroma formats
-  unsigned int max_bit_depth;  // highest bit depth among layers in group
+  MD5Context md5;              // hash of the group's output (--md5)
+  char file_name[PATH_MAX + 128];  // name of the group's output (for --md5)
+  int clip_warned;             // 1 once a frame was clipped to the canvas
+  int resample_warned;         // 1 once a frame was resampled to its segment
+  unsigned int lcr_bit_depth;  // highest bit depth of the group's layers from
+                               // the LCR (0 = not signalled for every layer)
+  int depth_warned;            // 1 once a deeper frame was scaled down
   char label[128];             // human-readable label for stderr
 } CompositeGroup;
 
@@ -734,30 +751,79 @@ static const char *comp_aux_type_names[] = { "alpha", "depth", "segmentation",
 static const char *comp_view_type_names[] = { "unspecified", "center", "left",
                                               "right", "explicit" };
 
-// Build composite groups from arrays of per-xlayer properties.
+// Name of the output of a composite group when there are several groups: the
+// output file name with the group label inserted before its extension. With
+// bare_for_stdout set and no output file name ("-"), the label alone is used.
+static void composite_group_name(const char *outfile_name, const char *label,
+                                 int bare_for_stdout, char *dst, size_t n) {
+  if (bare_for_stdout && strcmp(outfile_name, "-") == 0) {
+    snprintf(dst, n, "%s", label);
+    return;
+  }
+  const char *dot = strrchr(outfile_name, '.');
+  if (dot) {
+    snprintf(dst, n, "%.*s_%s%s", (int)(dot - outfile_name), outfile_name,
+             label, dot);
+  } else {
+    snprintf(dst, n, "%s_%s", outfile_name, label);
+  }
+}
+
+// BEGIN convert_row
+// Copies `count` samples of one row from a frame to the canvas, converting the
+// bit depth. `shift` is canvas bit depth minus frame bit depth: a shallower
+// frame is shifted up (exact), a deeper frame is scaled down with rounding.
+// The result is clamped to max_val. Samples are 8-bit (bps 1) or 16-bit
+// (bps 2), as stored.
+static void convert_row(const unsigned char *src, int src_bps,
+                        unsigned char *dst, int dst_bps, unsigned int count,
+                        int shift, unsigned int max_val) {
+  for (unsigned int col = 0; col < count; col++) {
+    unsigned int v =
+        src_bps == 2 ? ((const uint16_t *)src)[col] : (unsigned int)src[col];
+    if (shift > 0) {
+      v <<= shift;
+    } else if (shift < 0) {
+      v = (v + (1u << (-shift - 1))) >> -shift;
+    }
+    if (v > max_val) v = max_val;
+    if (dst_bps == 2)
+      ((uint16_t *)dst)[col] = (uint16_t)v;
+    else
+      dst[col] = (unsigned char)v;
+  }
+}
+// END convert_row
+
+// Build composite groups from arrays of per-embedded-layer properties.
 // Allocates comp_groups and fills *out_groups / *out_num_groups.
-// xlayer_ids[], layer_types[], aux_types[], view_types[] are parallel arrays
-// of length num_xlayers. config_indices[] provides the JSON config index for
-// each xlayer (-1 if built from decoder query).
-static void build_composite_groups(int num_xlayers, const int *xlayer_ids,
+// xlayer_ids[], mlayer_ids[], layer_types[], aux_types[], view_types[] and
+// view_ids[] are parallel arrays of length num_layers. config_indices[]
+// provides the JSON config index for each layer (-1 if built from decoder
+// query).
+static void build_composite_groups(int num_layers, const int *xlayer_ids,
+                                   const int *mlayer_ids,
                                    const int *layer_types, const int *aux_types,
-                                   const int *view_types,
+                                   const int *view_types, const int *view_ids,
+                                   const int *bit_depths,
                                    const int *config_indices,
                                    CompositeGroup **out_groups,
                                    int *out_num_groups) {
   CompositeGroup *groups =
-      (CompositeGroup *)calloc(num_xlayers, sizeof(CompositeGroup));
+      (CompositeGroup *)calloc(num_layers, sizeof(CompositeGroup));
   int num_groups = 0;
 
-  for (int i = 0; i < num_xlayers; i++) {
+  for (int i = 0; i < num_layers; i++) {
     int lt = layer_types[i];
     int at = aux_types[i];
     int vt = view_types[i];
+    // The view id only distinguishes views when the view type is explicit.
+    int vid = (vt == VIEW_EXPLICIT) ? view_ids[i] : -1;
     // Find existing group or create new
     int gidx = -1;
     for (int g = 0; g < num_groups; g++) {
       if (groups[g].layer_type == lt && groups[g].auxiliary_type == at &&
-          groups[g].view_type == vt) {
+          groups[g].view_type == vt && groups[g].view_id == vid) {
         gidx = g;
         break;
       }
@@ -767,14 +833,23 @@ static void build_composite_groups(int num_xlayers, const int *xlayer_ids,
       groups[gidx].layer_type = lt;
       groups[gidx].auxiliary_type = at;
       groups[gidx].view_type = vt;
-      groups[gidx].num_xlayers = 0;
+      groups[gidx].view_id = vid;
+      groups[gidx].num_layers = 0;
       groups[gidx].canvas = NULL;
       groups[gidx].outfile_cg = NULL;
       groups[gidx].layers_placed = 0;
       groups[gidx].frame_count = 0;
     }
-    int k = groups[gidx].num_xlayers++;
+    // Highest LCR bit depth of the group; unknown if any layer has none.
+    if (!bit_depths || bit_depths[i] <= 0) {
+      groups[gidx].lcr_bit_depth = (unsigned int)-1;
+    } else if (groups[gidx].lcr_bit_depth != (unsigned int)-1 &&
+               (unsigned int)bit_depths[i] > groups[gidx].lcr_bit_depth) {
+      groups[gidx].lcr_bit_depth = (unsigned int)bit_depths[i];
+    }
+    int k = groups[gidx].num_layers++;
     groups[gidx].xlayer_ids[k] = xlayer_ids[i];
+    groups[gidx].mlayer_ids[k] = mlayer_ids ? mlayer_ids[i] : -1;
     groups[gidx].xlayer_indices[k] = config_indices ? config_indices[i] : -1;
   }
 
@@ -782,25 +857,351 @@ static void build_composite_groups(int num_xlayers, const int *xlayer_ids,
   fprintf(stderr, "Atlas composite: %d output group(s)\n", num_groups);
   for (int g = 0; g < num_groups; g++) {
     CompositeGroup *cg = &groups[g];
+    if (cg->lcr_bit_depth == (unsigned int)-1) cg->lcr_bit_depth = 0;
     const char *lt_name = (cg->layer_type >= 0 && cg->layer_type < 4)
                               ? comp_layer_type_names[cg->layer_type]
                               : "unknown";
     const char *vt_name = (cg->view_type >= 0 && cg->view_type < 5)
                               ? comp_view_type_names[cg->view_type]
                               : "unknown";
+    char view_label[32];
+    if (cg->view_type == VIEW_EXPLICIT && cg->view_id >= 0) {
+      snprintf(view_label, sizeof(view_label), "%s%d", vt_name, cg->view_id);
+    } else {
+      snprintf(view_label, sizeof(view_label), "%s", vt_name);
+    }
     if (cg->layer_type == AUX_LAYER && cg->auxiliary_type >= 0 &&
         cg->auxiliary_type < 4) {
       snprintf(cg->label, sizeof(cg->label), "%s_%s_%s",
-               comp_aux_type_names[cg->auxiliary_type], lt_name, vt_name);
+               comp_aux_type_names[cg->auxiliary_type], lt_name, view_label);
     } else {
-      snprintf(cg->label, sizeof(cg->label), "%s_%s", lt_name, vt_name);
+      snprintf(cg->label, sizeof(cg->label), "%s_%s", lt_name, view_label);
     }
-    fprintf(stderr, "  group %d [%s]: %d xlayer(s)\n", g, cg->label,
-            cg->num_xlayers);
+    fprintf(stderr, "  group %d [%s]: %d layer(s)\n", g, cg->label,
+            cg->num_layers);
   }
 
   *out_groups = groups;
   *out_num_groups = num_groups;
+}
+
+// Asks the decoder for the atlas that the LCR of extended layer `xlayer_id`
+// points to (-1: the lowest extended layer that has one). Returns 1 when the
+// atlas is available.
+static int get_atlas_info(avm_codec_ctx_t *ctx, int xlayer_id,
+                          avm_atlas_info_t *info) {
+  memset(info, 0, sizeof(*info));
+  info->xlayer_id = xlayer_id;
+  return !AVM_CODEC_CONTROL_TYPECHECKED(ctx, AV2D_GET_ATLAS_INFO, info);
+}
+
+// Asks the decoder for the layer info of the LCR: of all the extended layers
+// (xlayer_id -1), or only of extended layer `xlayer_id`. Returns 1 when the
+// info is available.
+static int get_lcr_info(avm_codec_ctx_t *ctx, int xlayer_id,
+                        avm_lcr_info_t *info) {
+  memset(info, 0, sizeof(*info));
+  if (AVM_CODEC_CONTROL_TYPECHECKED(ctx, AV2D_GET_LCR_INFO, info)) return 0;
+  if (xlayer_id < 0) return 1;
+  for (int i = 0; i < info->num_xlayers; i++) {
+    if (info->xlayers[i].xlayer_id == xlayer_id) {
+      info->xlayers[0] = info->xlayers[i];
+      info->num_xlayers = 1;
+      return 1;
+    }
+  }
+  info->num_xlayers = 0;
+  return 0;
+}
+
+// ---- Annex D composition of a multistream atlas ----
+//
+// Used with --atlas-composite when the atlas is a MULTISTREAM_ATLAS or a
+// MULTISTREAM_ALPHA_ATLAS and an MSDO is in effect. All the segments of the
+// atlas are composed onto one canvas, one composite frame per temporal unit.
+// The frames come from the output of the decoder: the frame of a segment is
+// the one of the lowest embedded layer of its xlayer in the temporal unit, and
+// an xlayer with no frame in a temporal unit keeps its previous frame.
+typedef struct AnnexDState {
+  avm_atlas_info_t atlas;  // the atlas read when this mode was chosen
+  avm_image_t *canvas;
+  avm_image_t *last[MAX_NUM_XLAYERS];    // frame to compose for each xlayer
+  avm_image_t *tu_img[MAX_NUM_XLAYERS];  // copy of the frame of this TU
+  int in_atlas[MAX_NUM_XLAYERS];         // xlayer is named by a segment
+  int warned_layers[MAX_NUM_XLAYERS];    // warned about dropped embedded layers
+  int warned_unused[MAX_NUM_XLAYERS];    // warned about an xlayer not in atlas
+  int warned_failed;
+  int failed_tus;  // temporal units that could not be composed
+  int warned_reload;  // warned that the atlas is re-read for every TU
+  int tus_composed;   // temporal units composed so far
+  int warned_no_atlas;  // warned that no multistream atlas applies
+  int returned;  // the composite of this round was returned
+} AnnexDState;
+
+// Whether two atlas descriptions give the same layout.
+static int atlas_info_equal(const avm_atlas_info_t *a,
+                            const avm_atlas_info_t *b) {
+  if (a->atlas_width != b->atlas_width || a->atlas_height != b->atlas_height ||
+      a->num_segments != b->num_segments ||
+      a->atlas_segment_mode_idc != b->atlas_segment_mode_idc ||
+      a->background_present != b->background_present ||
+      a->background_red != b->background_red ||
+      a->background_green != b->background_green ||
+      a->background_blue != b->background_blue)
+    return 0;
+  const int n = a->num_segments < 256 ? a->num_segments : 256;
+  for (int i = 0; i < n; i++) {
+    if (a->segments[i].xlayer_id != b->segments[i].xlayer_id ||
+        a->segments[i].pos_x != b->segments[i].pos_x ||
+        a->segments[i].pos_y != b->segments[i].pos_y ||
+        a->segments[i].width != b->segments[i].width ||
+        a->segments[i].height != b->segments[i].height ||
+        a->segments[i].segment_id != b->segments[i].segment_id ||
+        a->segments[i].alpha_segment_flag != b->segments[i].alpha_segment_flag)
+      return 0;
+  }
+  return 1;
+}
+
+// Asks again for the atlas of each extended layer of the LCR info and updates
+// the stored atlases (the group path). Prints a warning for each change.
+// `tu` is the number of the temporal unit, for the messages.
+static void reread_xlayer_atlases(avm_codec_ctx_t *decoder,
+                                  const avm_lcr_info_t *lcr,
+                                  avm_atlas_info_t *atlases, int *valid,
+                                  int tu) {
+  for (int li = 0; li < lcr->num_xlayers; li++) {
+    const int xl = lcr->xlayers[li].xlayer_id;
+    if (xl < 0 || xl >= MAX_NUM_XLAYERS) continue;
+    avm_atlas_info_t cur;
+    if (!get_atlas_info(decoder, xl, &cur)) {
+      if (valid[xl]) {
+        valid[xl] = 0;
+        fprintf(stderr,
+                "Warning: no atlas applies to extended layer %d from temporal "
+                "unit %d.\n",
+                xl, tu);
+      }
+      continue;
+    }
+    if (!valid[xl]) {
+      valid[xl] = 1;
+      atlases[xl] = cur;
+      if (tu > 0)
+        fprintf(stderr,
+                "Warning: an atlas applies to extended layer %d from temporal "
+                "unit %d: %dx%d canvas, %d segment(s).\n",
+                xl, tu, cur.atlas_width, cur.atlas_height, cur.num_segments);
+      continue;
+    }
+    if (cur.atlas_segment_id != atlases[xl].atlas_segment_id ||
+        cur.atlas_obu_xlayer_id != atlases[xl].atlas_obu_xlayer_id ||
+        !atlas_info_equal(&atlases[xl], &cur)) {
+      fprintf(stderr,
+              "Warning: the atlas of extended layer %d changed before "
+              "temporal unit %d: %dx%d canvas, %d segment(s); the new atlas "
+              "is used from here (the canvases keep their size).\n",
+              xl, tu, cur.atlas_width, cur.atlas_height, cur.num_segments);
+      atlases[xl] = cur;
+    }
+  }
+}
+
+// Copies `src` into *dst, (re)allocating *dst when the format or size differ.
+static int copy_image(avm_image_t **dst, const avm_image_t *src) {
+  if (*dst && ((*dst)->fmt != src->fmt || (*dst)->d_w != src->d_w ||
+               (*dst)->d_h != src->d_h)) {
+    avm_img_free(*dst);
+    *dst = NULL;
+  }
+  if (!*dst) {
+    *dst = avm_img_alloc(NULL, src->fmt, src->d_w, src->d_h, 16);
+    if (!*dst) return -1;
+  }
+  avm_image_t *d = *dst;
+  d->bit_depth = src->bit_depth;
+  d->monochrome = src->monochrome;
+  d->csp = src->csp;
+  d->range = src->range;
+  d->cp = src->cp;
+  d->tc = src->tc;
+  d->mc = src->mc;
+  const int bps = (src->fmt & AVM_IMG_FMT_HIGHBITDEPTH) ? 2 : 1;
+  for (int p = 0; p < 3; p++) {
+    const int rows = avm_img_plane_height(src, p);
+    const size_t bytes = (size_t)avm_img_plane_width(src, p) * bps;
+    for (int r = 0; r < rows; r++) {
+      memcpy(d->planes[p] + (size_t)r * d->stride[p],
+             src->planes[p] + (size_t)r * src->stride[p], bytes);
+    }
+  }
+  return 0;
+}
+
+// Returns the composite frame of the next temporal unit, then NULL. It takes
+// all the frames the decoder has ready (the output of one temporal unit) and
+// returns NULL when there is none.
+static avm_image_t *annexd_next_frame(AnnexDState *st, avm_codec_ctx_t *decoder,
+                                      avm_codec_iter_t *iter) {
+  if (st->returned) {
+    st->returned = 0;
+    return NULL;
+  }
+  // The atlas is read again for every temporal unit: an atlas segment OBU is
+  // not guaranteed to be unique for its xlayer and atlas_segment_id, so a later
+  // one can replace the atlas the composition started with.
+  if (!st->warned_reload) {
+    st->warned_reload = 1;
+    fprintf(stderr,
+            "Warning: the atlas is read again for every temporal unit, because "
+            "the uniqueness of an atlas segment (ATS) OBU is not guaranteed: an "
+            "ATS with the same ids can be sent again with a different "
+            "content.\n");
+  }
+  {
+    avm_atlas_info_t cur;
+    const int have_cur =
+        get_atlas_info(decoder, -1, &cur) &&
+        (cur.atlas_segment_mode_idc == MULTISTREAM_ATLAS ||
+         cur.atlas_segment_mode_idc == MULTISTREAM_ALPHA_ATLAS) &&
+        cur.num_segments > 0;
+    if (!have_cur) {
+      // The MSDO or its atlas no longer applies (for example a new coded video
+      // sequence without an MSDO); the last atlas is still used.
+      if (!st->warned_no_atlas) {
+        st->warned_no_atlas = 1;
+        fprintf(stderr,
+                "Warning: no multistream atlas applies from temporal unit %d "
+                "(the MSDO or the atlas is no longer present); the last atlas "
+                "is still used.\n",
+                st->tus_composed);
+      }
+    } else {
+      st->warned_no_atlas = 0;
+    }
+    if (have_cur && !atlas_info_equal(&st->atlas, &cur)) {
+      if (st->canvas && ((int)st->canvas->d_w != cur.atlas_width ||
+                         (int)st->canvas->d_h != cur.atlas_height)) {
+        fprintf(stderr,
+                "Warning: the canvas size of the output stays %ux%u; the "
+                "size of the new atlas is not applied.\n",
+                st->canvas->d_w, st->canvas->d_h);
+      }
+      st->atlas = cur;
+      memset(st->in_atlas, 0, sizeof(st->in_atlas));
+      for (int si = 0; si < cur.num_segments && si < 256; si++) {
+        const int sx = cur.segments[si].xlayer_id;
+        if (sx >= 0 && sx < MAX_NUM_XLAYERS) st->in_atlas[sx] = 1;
+      }
+    }
+  }
+  const avm_atlas_info_t *at = &st->atlas;
+
+  int tu_count[MAX_NUM_XLAYERS] = { 0 };
+  unsigned int tu_mask[MAX_NUM_XLAYERS] = { 0 };
+  int tu_min_ml[MAX_NUM_XLAYERS];
+  for (int i = 0; i < MAX_NUM_XLAYERS; i++) tu_min_ml[i] = -1;
+
+  int got = 0;
+  avm_image_t *img;
+  while ((img = avm_codec_get_frame(decoder, iter))) {
+    const int xl = img->xlayer_id, ml = img->mlayer_id;
+    if (xl < 0 || xl >= MAX_NUM_XLAYERS) continue;
+    if (!st->in_atlas[xl]) {
+      if (!st->warned_unused[xl]) {
+        st->warned_unused[xl] = 1;
+        fprintf(stderr,
+                "Warning: xlayer %d is not named by a segment of the atlas; "
+                "its frames are not saved.\n",
+                xl);
+      }
+      continue;
+    }
+    tu_count[xl]++;
+    if (ml >= 0 && ml < 32) tu_mask[xl] |= 1u << ml;
+    // Compose the lowest embedded layer present in the temporal unit.
+    if (tu_min_ml[xl] < 0 || ml < tu_min_ml[xl]) {
+      if (copy_image(&st->tu_img[xl], img) != 0)
+        die("Error: failed to allocate a frame copy for composition\n");
+      tu_min_ml[xl] = ml;
+    }
+    got = 1;
+  }
+  if (!got) return NULL;
+  st->tus_composed++;
+
+  for (int xl = 0; xl < MAX_NUM_XLAYERS; xl++) {
+    if (tu_count[xl] > 1 && !st->warned_layers[xl]) {
+      st->warned_layers[xl] = 1;
+      char ids[64] = { 0 };
+      size_t len = 0;
+      for (int m = 0; m < 32 && len + 4 < sizeof(ids); m++) {
+        if (tu_mask[xl] & (1u << m))
+          len += snprintf(ids + len, sizeof(ids) - len, "%s%d", len ? ", " : "",
+                          m);
+      }
+      fprintf(stderr,
+              "Warning: xlayer %d has embedded layers %s; only the lowest "
+              "embedded layer of each temporal unit is composed, the others "
+              "are not saved. Decode without --atlas-composite (e.g. "
+              "--all-layers --num-streams=N) to save them.\n",
+              xl, ids);
+    }
+    if (tu_min_ml[xl] >= 0) {
+      avm_image_t *t = st->last[xl];
+      st->last[xl] = st->tu_img[xl];
+      st->tu_img[xl] = t;
+    }
+  }
+
+  // The frame of each segment: the latest frame of its xlayer (the previous
+  // frame is repeated for an xlayer with no frame in this temporal unit).
+  const avm_image_t *seg[256];
+  const int n = at->num_segments < 256 ? at->num_segments : 256;
+  for (int i = 0; i < n; i++) {
+    const int xl = at->segments[i].xlayer_id;
+    seg[i] = (xl >= 0 && xl < MAX_NUM_XLAYERS) ? st->last[xl] : NULL;
+  }
+
+  if (!st->canvas) {
+    // The canvas takes the highest bit depth of the texture segments (the
+    // alpha mattes have their own) and the format of the first texture.
+    unsigned int depth = 0;
+    const avm_image_t *ref = NULL;
+    for (int i = 0; i < n; i++) {
+      if (!seg[i] || at->segments[i].alpha_segment_flag) continue;
+      if (seg[i]->bit_depth > depth) depth = seg[i]->bit_depth;
+      if (!ref) ref = seg[i];
+    }
+    if (!ref) return NULL;  // no texture frame yet
+    st->canvas =
+        avm_img_alloc(NULL, ref->fmt, at->atlas_width, at->atlas_height, 32);
+    if (!st->canvas)
+      die("Error: failed to allocate the %dx%d composite canvas\n",
+          at->atlas_width, at->atlas_height);
+    st->canvas->bit_depth = depth;
+    st->canvas->monochrome = ref->monochrome;
+    st->canvas->csp = ref->csp;
+    st->canvas->range = ref->range;
+    st->canvas->cp = ref->cp;
+    st->canvas->tc = ref->tc;
+    st->canvas->mc = ref->mc;
+  }
+
+  if (atlas_compose_frame(at, seg, st->canvas) != 0) {
+    st->failed_tus++;
+    if (!st->warned_failed) {
+      st->warned_failed = 1;
+      fprintf(stderr,
+              "Error: the frames of a temporal unit cannot be composed (for "
+              "example, texture segments with different chroma formats); no "
+              "composite frame is written for it. The total is reported at "
+              "the end.\n");
+    }
+    return NULL;
+  }
+  st->returned = 1;
+  return st->canvas;
 }
 
 static int main_loop(int argc, const char **argv_) {
@@ -846,8 +1247,33 @@ static int main_loop(int argc, const char **argv_) {
   CompositeGroup *comp_groups = NULL;
   int num_comp_groups = 0;
   int comp_groups_built = 0;
+  // Annex D composition of a multistream atlas (used when an MSDO is in
+  // effect).
+  int annexd_mode = 0;
+  // The Annex D composition was used at least once. Until an atlas with an MSDO
+  // is found, the frames are written as they are (the stream may start without
+  // them); once found, the last atlas is kept: the decoder forgets a global
+  // atlas at a random access point, and a stream may not send it again.
+  int annexd_used = 0;
+  int warned_atlas_no_msdo = 0;
+  // Size and format of the first frame written, to warn when the frames that
+  // follow (the composite) differ: the Y4M header cannot change.
+  unsigned int out_w = 0, out_h = 0, out_bd = 0;
+  int out_fmt = 0, out_mono = 0, warned_out_format = 0;
+  AnnexDState annexd;
+  memset(&annexd, 0, sizeof(annexd));
   avm_atlas_info_t dec_atlas_info;
   memset(&dec_atlas_info, 0, sizeof(dec_atlas_info));
+  // The atlas of each extended layer (the one its LCR points to), for the
+  // composition by groups.
+  avm_atlas_info_t *xlayer_atlas =
+      (avm_atlas_info_t *)calloc(MAX_NUM_XLAYERS, sizeof(*xlayer_atlas));
+  int xlayer_atlas_valid[MAX_NUM_XLAYERS] = { 0 };
+  int group_tus = 0;  // temporal units seen by the group path
+  if (!xlayer_atlas) die("Error: out of memory\n");
+  // The layer info of the LCR (the atlas segment of each embedded layer).
+  avm_lcr_info_t *lcr_all = (avm_lcr_info_t *)calloc(1, sizeof(*lcr_all));
+  if (!lcr_all) die("Error: out of memory\n");
   int random_access_point_index = 0;
   int bru_opt_mode = 0;
   avm_image_t *scaled_img = NULL;
@@ -1071,6 +1497,11 @@ static int main_loop(int argc, const char **argv_) {
 
   // Atlas composite setup
   xlayer_config_init(&xlayer_cfg);
+  if (atlas_composite && num_streams > 1) {
+    // Composite output is written per composite group, not per stream.
+    fprintf(stderr, "Warning: --num-streams is ignored with --atlas-composite.\n");
+    num_streams = 1;
+  }
   if (atlas_composite) {
     output_all_layers = 1;  // implicitly enable all-layers output
   }
@@ -1084,19 +1515,28 @@ static int main_loop(int argc, const char **argv_) {
     }
     // Build composite groups eagerly from JSON config
     if (atlas_composite && xlayer_cfg.enable_atlas) {
-      int xlids[MAX_NUM_XLAYERS], lts[MAX_NUM_XLAYERS];
-      int ats[MAX_NUM_XLAYERS], vts[MAX_NUM_XLAYERS];
-      int idxs[MAX_NUM_XLAYERS];
+      int xlids[MAX_COMPOSITE_LAYERS], mlids[MAX_COMPOSITE_LAYERS];
+      int lts[MAX_COMPOSITE_LAYERS], ats[MAX_COMPOSITE_LAYERS];
+      int vts[MAX_COMPOSITE_LAYERS], vids[MAX_COMPOSITE_LAYERS];
+      int idxs[MAX_COMPOSITE_LAYERS];
+      int nlayers = 0;
       for (int xi = 0; xi < xlayer_cfg.num_xlayers; xi++) {
         const XLayerEncConfig *xl = &xlayer_cfg.xlayers[xi];
-        xlids[xi] = xl->xlayer_id;
-        lts[xi] = xl->layer_type;
-        ats[xi] = (xl->layer_type == AUX_LAYER) ? xl->auxiliary_type : -1;
-        vts[xi] = xl->view_type;
-        idxs[xi] = xi;
+        const int nml = (xl->num_embedded_layers > 1) ? xl->num_embedded_layers
+                                                      : 1;
+        for (int m = 0; m < nml && m < MAX_NUM_MLAYERS; m++) {
+          xlids[nlayers] = xl->xlayer_id;
+          mlids[nlayers] = m;
+          lts[nlayers] = xl->layer_type;
+          ats[nlayers] = (xl->layer_type == AUX_LAYER) ? xl->auxiliary_type : -1;
+          vts[nlayers] = resolve_mlayer_view_type(xl, m);
+          vids[nlayers] = resolve_mlayer_view_id(xl, m);
+          idxs[nlayers] = xi;
+          nlayers++;
+        }
       }
-      build_composite_groups(xlayer_cfg.num_xlayers, xlids, lts, ats, vts, idxs,
-                             &comp_groups, &num_comp_groups);
+      build_composite_groups(nlayers, xlids, mlids, lts, ats, vts, vids, NULL,
+                             idxs, &comp_groups, &num_comp_groups);
       comp_groups_built = 1;
     }
   }
@@ -1146,6 +1586,14 @@ static int main_loop(int argc, const char **argv_) {
 
   outfile_pattern = outfile_pattern ? outfile_pattern : "-";
   const int single_file = is_single_file(outfile_pattern);
+  // With --atlas-composite every composite group is written to its own file
+  // (<name>_<label>.<ext>) when there are several groups, so the plain -o file
+  // would stay empty. Don't create it up front when the group count is not
+  // known yet (decoder-query path) or is greater than one; it is opened later
+  // if a single group (or the per-layer fallback) turns out to need it.
+  const int defer_main_outfile =
+      atlas_composite && num_streams == 1 && !do_md5 && outfile_pattern &&
+      (!comp_groups_built || num_comp_groups > 1);
 
   if (!noblit && single_file) {
     generate_filename(outfile_pattern, outfile_name, PATH_MAX,
@@ -1163,7 +1611,7 @@ static int main_loop(int argc, const char **argv_) {
     } else {
       if (num_streams > 1) {
         // outfile will be set to outfile_substream[stream_id] below.
-      } else {
+      } else if (!defer_main_outfile) {
         outfile = open_outfile(outfile_name);
       }
     }
@@ -1172,22 +1620,26 @@ static int main_loop(int argc, const char **argv_) {
     if (atlas_composite && comp_groups_built && num_comp_groups > 1) {
       for (int g = 0; g < num_comp_groups; g++) {
         char group_name[PATH_MAX + 128] = { 0 };
-        // Insert group label before extension
-        const char *dot = strrchr(outfile_name, '.');
-        if (dot) {
-          size_t base_len = (size_t)(dot - outfile_name);
-          snprintf(group_name, sizeof(group_name), "%.*s_%s%s", (int)base_len,
-                   outfile_name, comp_groups[g].label, dot);
+        composite_group_name(outfile_name, comp_groups[g].label, do_md5,
+                             group_name, sizeof(group_name));
+        if (do_md5) {
+          // --md5: hash what the group's file would contain, write no file.
+          MD5Init(&comp_groups[g].md5);
+          snprintf(comp_groups[g].file_name, sizeof(comp_groups[g].file_name),
+                   "%s", group_name);
         } else {
-          snprintf(group_name, sizeof(group_name), "%s_%s", outfile_name,
-                   comp_groups[g].label);
+          comp_groups[g].outfile_cg = open_outfile(group_name);
+          fprintf(stderr, "  group %d output: %s\n", g, group_name);
         }
-        comp_groups[g].outfile_cg = open_outfile(group_name);
-        fprintf(stderr, "  group %d output: %s\n", g, group_name);
       }
     } else if (atlas_composite && comp_groups_built && num_comp_groups == 1) {
       // Single group: reuse the main outfile
       comp_groups[0].outfile_cg = outfile;
+      if (do_md5) {
+        MD5Init(&comp_groups[0].md5);
+        snprintf(comp_groups[0].file_name, sizeof(comp_groups[0].file_name),
+                 "%s", outfile_name);
+      }
     }
   }
 
@@ -1289,9 +1741,14 @@ static int main_loop(int argc, const char **argv_) {
     goto fail;
   }
 
+  // Composition works on whole temporal units, so feed the decoder one
+  // temporal unit at a time (OBU files).
+  const int whole_tu = atlas_composite;
+
   if (arg_skip) fprintf(stderr, "Skipping first %d frames.\n", arg_skip);
   while (arg_skip) {
-    if (read_frame(&input, &buf, &bytes_in_buffer, &buffer_size)) break;
+    if (read_frame(&input, &buf, &bytes_in_buffer, &buffer_size, whole_tu))
+      break;
     arg_skip--;
   }
 
@@ -1322,7 +1779,7 @@ static int main_loop(int argc, const char **argv_) {
 
     frame_avail = 0;
     if (!stop_after || frame_in < stop_after) {
-      if (!read_frame(&input, &buf, &bytes_in_buffer, &buffer_size)) {
+      if (!read_frame(&input, &buf, &bytes_in_buffer, &buffer_size, whole_tu)) {
         frame_avail = 1;
         // frame_in counts number of frame units i.e. multiple tile
         // groups that compose one frame count as 1.
@@ -1373,27 +1830,153 @@ static int main_loop(int argc, const char **argv_) {
     got_data = 0;
 
     // Deferred composite group building from decoder LCR/Atlas info
-    if (atlas_composite && !comp_groups_built) {
+    if (atlas_composite && !comp_groups_built && !annexd_mode) {
       avm_lcr_info_t lcr_info;
       memset(&lcr_info, 0, sizeof(lcr_info));
       memset(&dec_atlas_info, 0, sizeof(dec_atlas_info));
 
-      int have_lcr = !AVM_CODEC_CONTROL_TYPECHECKED(&decoder, AV2D_GET_LCR_INFO,
-                                                    &lcr_info);
-      int have_atlas = !AVM_CODEC_CONTROL_TYPECHECKED(
-          &decoder, AV2D_GET_ATLAS_INFO, &dec_atlas_info);
+      int have_lcr = get_lcr_info(&decoder, -1, &lcr_info);
+      if (have_lcr) *lcr_all = lcr_info;
+      int have_atlas = get_atlas_info(&decoder, -1, &dec_atlas_info);
 
-      if (have_lcr && lcr_info.num_xlayers > 0) {
-        int xlids[31], lts[31], ats_arr[31], vts[31];
-        for (int li = 0; li < lcr_info.num_xlayers; li++) {
-          xlids[li] = lcr_info.xlayers[li].xlayer_id;
-          lts[li] = lcr_info.xlayers[li].layer_type;
-          ats_arr[li] = lcr_info.xlayers[li].auxiliary_type;
-          vts[li] = lcr_info.xlayers[li].view_type;
+      // A multistream atlas is only used together with an MSDO. The query
+      // returns it without an MSDO only when an LCR points to it; that use is
+      // not supported, so ignore the atlas and use no atlas segmentation
+      // information.
+      if (have_atlas &&
+          (dec_atlas_info.atlas_segment_mode_idc == MULTISTREAM_ATLAS ||
+           dec_atlas_info.atlas_segment_mode_idc == MULTISTREAM_ALPHA_ATLAS) &&
+          !dec_atlas_info.multistream_decoder_mode) {
+        if (!warned_atlas_no_msdo) {
+          warned_atlas_no_msdo = 1;
+          fprintf(stderr,
+                  "Warning: an LCR points to a MULTISTREAM_ATLAS or "
+                  "MULTISTREAM_ALPHA_ATLAS but there is no MSDO "
+                  "(multistream_decoder_mode is 0); the atlas is ignored and "
+                  "no atlas segmentation information is used.\n");
         }
-        build_composite_groups(lcr_info.num_xlayers, xlids, lts, ats_arr, vts,
-                               NULL, &comp_groups, &num_comp_groups);
+        memset(&dec_atlas_info, 0, sizeof(dec_atlas_info));
+        have_atlas = 0;
+      }
+
+      // A multistream atlas with an MSDO: compose all its segments onto one
+      // canvas as in Annex D, one composite frame per temporal unit. The atlas
+      // gives the layout, so no LCR is needed. This needs monotonic output
+      // order, so that the frames the decoder returns after a temporal unit
+      // belong to it.
+      if (have_atlas &&
+          (dec_atlas_info.atlas_segment_mode_idc == MULTISTREAM_ATLAS ||
+           dec_atlas_info.atlas_segment_mode_idc == MULTISTREAM_ALPHA_ATLAS) &&
+          dec_atlas_info.multistream_decoder_mode) {
+        unsigned int mono_flag = 0;
+        const int size_differs =
+            out_w != 0 && (dec_atlas_info.atlas_width != (int)out_w ||
+                           dec_atlas_info.atlas_height != (int)out_h);
+        if (size_differs) {
+          fprintf(stderr,
+                  "Warning: the atlas canvas is %dx%d but the frames already "
+                  "written are %ux%u (the Y4M header cannot change); the "
+                  "composition is not started and the frames are written as "
+                  "they are.\n",
+                  dec_atlas_info.atlas_width, dec_atlas_info.atlas_height,
+                  out_w, out_h);
+        } else if (!AVM_CODEC_CONTROL_TYPECHECKED(
+                       &decoder, AV2D_GET_MONOTONIC_OUTPUT_ORDER,
+                       &mono_flag) &&
+                   mono_flag) {
+          annexd_mode = 1;
+          annexd_used = 1;
+          annexd.returned = 0;
+          annexd.atlas = dec_atlas_info;
+          memset(annexd.in_atlas, 0, sizeof(annexd.in_atlas));
+          for (int si = 0; si < dec_atlas_info.num_segments && si < 256; si++) {
+            const int sx = dec_atlas_info.segments[si].xlayer_id;
+            if (sx >= 0 && sx < MAX_NUM_XLAYERS) annexd.in_atlas[sx] = 1;
+          }
+          fprintf(stderr,
+                  "Annex D composition: %dx%d canvas, %d segment(s), one "
+                  "composite frame per temporal unit\n",
+                  dec_atlas_info.atlas_width, dec_atlas_info.atlas_height,
+                  dec_atlas_info.num_segments);
+          if (!outfile && !noblit && single_file && !do_md5 && num_streams == 1)
+            outfile = open_outfile(outfile_name);
+        } else {
+          fprintf(stderr,
+                  "Warning: the Annex D composition needs monotonic output "
+                  "order; using the composition by groups instead.\n");
+        }
+      }
+
+      if (annexd_mode) {
+        // Nothing else to set up.
+      } else if (have_lcr && lcr_info.num_xlayers > 0) {
+        int xlids[MAX_COMPOSITE_LAYERS], mlids[MAX_COMPOSITE_LAYERS];
+        int lts[MAX_COMPOSITE_LAYERS], ats_arr[MAX_COMPOSITE_LAYERS];
+        int vts[MAX_COMPOSITE_LAYERS], vids[MAX_COMPOSITE_LAYERS];
+        int bds[MAX_COMPOSITE_LAYERS];
+        int nlayers = 0;
+        for (int li = 0; li < lcr_info.num_xlayers; li++) {
+          const avm_xlayer_layer_info_t *xli = &lcr_info.xlayers[li];
+          int added = 0;
+          for (int m = 0; m < AVM_LCR_MAX_MLAYERS; m++) {
+            if (!xli->mlayers[m].present) continue;
+            xlids[nlayers] = xli->xlayer_id;
+            mlids[nlayers] = m;
+            lts[nlayers] = xli->mlayers[m].layer_type;
+            ats_arr[nlayers] = xli->mlayers[m].auxiliary_type;
+            vts[nlayers] = xli->mlayers[m].view_type;
+            vids[nlayers] = xli->mlayers[m].view_id;
+            bds[nlayers] = xli->bit_depth;
+            nlayers++;
+            added++;
+          }
+          if (!added) {
+            // No embedded layer info in the LCR: treat the xlayer as a
+            // single layer that matches any embedded layer.
+            xlids[nlayers] = xli->xlayer_id;
+            mlids[nlayers] = -1;
+            lts[nlayers] = xli->layer_type;
+            ats_arr[nlayers] = xli->auxiliary_type;
+            vts[nlayers] = xli->view_type;
+            vids[nlayers] = -1;
+            bds[nlayers] = xli->bit_depth;
+            nlayers++;
+          }
+        }
+        build_composite_groups(nlayers, xlids, mlids, lts, ats_arr, vts, vids,
+                               bds, NULL, &comp_groups, &num_comp_groups);
         comp_groups_built = 1;
+
+        // Ask for the atlas of each extended layer: the one that its LCR
+        // points to. Extended layers may point to different atlases.
+        int first_atlas_xl = -1, atlases_differ = 0;
+        for (int li = 0; li < lcr_info.num_xlayers; li++) {
+          const int xl = lcr_info.xlayers[li].xlayer_id;
+          if (xl < 0 || xl >= MAX_NUM_XLAYERS) continue;
+          if (!get_atlas_info(&decoder, xl, &xlayer_atlas[xl])) continue;
+          xlayer_atlas_valid[xl] = 1;
+          if (first_atlas_xl < 0) {
+            first_atlas_xl = xl;
+          } else if (xlayer_atlas[xl].atlas_obu_xlayer_id !=
+                         xlayer_atlas[first_atlas_xl].atlas_obu_xlayer_id ||
+                     xlayer_atlas[xl].atlas_segment_id !=
+                         xlayer_atlas[first_atlas_xl].atlas_segment_id) {
+            atlases_differ = 1;
+          }
+        }
+        if (atlases_differ) {
+          fprintf(stderr,
+                  "Warning: the extended layers point to different atlases; "
+                  "each frame is placed with the atlas of its own extended "
+                  "layer.\n");
+        }
+        if (first_atlas_xl >= 0) {
+          have_atlas = 1;
+          dec_atlas_info = xlayer_atlas[first_atlas_xl];
+        } else {
+          have_atlas = 0;
+          memset(&dec_atlas_info, 0, sizeof(dec_atlas_info));
+        }
 
         if (have_atlas && dec_atlas_info.num_segments > 0) {
           fprintf(stderr,
@@ -1407,33 +1990,59 @@ static int main_loop(int argc, const char **argv_) {
           if (num_comp_groups > 1) {
             for (int g = 0; g < num_comp_groups; g++) {
               char group_name[PATH_MAX + 128] = { 0 };
-              const char *dot = strrchr(outfile_name, '.');
-              if (dot) {
-                size_t base_len = (size_t)(dot - outfile_name);
-                snprintf(group_name, sizeof(group_name), "%.*s_%s%s",
-                         (int)base_len, outfile_name, comp_groups[g].label,
-                         dot);
+              composite_group_name(outfile_name, comp_groups[g].label, do_md5,
+                                   group_name, sizeof(group_name));
+              if (do_md5) {
+                // --md5: hash what the group's file would contain, write no
+                // file.
+                MD5Init(&comp_groups[g].md5);
+                snprintf(comp_groups[g].file_name,
+                         sizeof(comp_groups[g].file_name), "%s", group_name);
               } else {
-                snprintf(group_name, sizeof(group_name), "%s_%s", outfile_name,
-                         comp_groups[g].label);
+                comp_groups[g].outfile_cg = open_outfile(group_name);
+                fprintf(stderr, "  group %d output: %s\n", g, group_name);
               }
-              comp_groups[g].outfile_cg = open_outfile(group_name);
-              fprintf(stderr, "  group %d output: %s\n", g, group_name);
             }
           } else if (num_comp_groups == 1) {
+            if (!outfile && !do_md5 && num_streams == 1)
+              outfile = open_outfile(outfile_name);
             comp_groups[0].outfile_cg = outfile;
+            if (do_md5) {
+              MD5Init(&comp_groups[0].md5);
+              snprintf(comp_groups[0].file_name,
+                       sizeof(comp_groups[0].file_name), "%s", outfile_name);
+            }
           }
         }
+      } else if (!have_atlas) {
+        // Neither an LCR nor an atlas yet: the stream can start without them
+        // (an MSDO and an atlas may come at a later random access point).
+        // atlas_composite stays set, the block runs again for the next
+        // temporal unit, and the frames are written as they are meanwhile.
+        if (!outfile && !noblit && single_file && !do_md5 && num_streams == 1)
+          outfile = open_outfile(outfile_name);
       } else {
         // No LCR info available — atlas composite not possible
         fprintf(stderr,
                 "Warning: no LCR info in bitstream, atlas composite disabled. "
                 "Falling back to per-layer output.\n");
         atlas_composite = 0;
+        // The per-layer output below writes to the main output file.
+        if (!outfile && !noblit && single_file && !do_md5 && num_streams == 1)
+          outfile = open_outfile(outfile_name);
       }
     }
 
-    while ((img = avm_codec_get_frame(&decoder, &iter))) {
+    // The group path asks for the atlas of each extended layer again for every
+    // temporal unit, because an atlas can change (or appear) later.
+    if (atlas_composite && comp_groups_built && !annexd_mode) {
+      reread_xlayer_atlases(&decoder, lcr_all, xlayer_atlas,
+                            xlayer_atlas_valid, group_tus);
+      group_tus++;
+    }
+
+    while ((img = annexd_mode ? annexd_next_frame(&annexd, &decoder, &iter)
+                              : avm_codec_get_frame(&decoder, &iter))) {
       // frame_out does not include hidden frames.
       ++frame_out;
       if (frame_in < frame_out) {  // No OBUs for show_existing_frame.
@@ -1520,14 +2129,16 @@ static int main_loop(int argc, const char **argv_) {
         }
 
         // Atlas composite mode: place decoded xlayer into its group's canvas
-        if (atlas_composite && comp_groups_built) {
+        if (atlas_composite && comp_groups_built && !annexd_mode) {
           int xlid = img->xlayer_id;
 
           // Find this xlayer's composite group by xlayer_id
           int gidx = -1;
           for (int g = 0; g < num_comp_groups; g++) {
-            for (int k = 0; k < comp_groups[g].num_xlayers; k++) {
-              if (comp_groups[g].xlayer_ids[k] == xlid) {
+            for (int k = 0; k < comp_groups[g].num_layers; k++) {
+              if (comp_groups[g].xlayer_ids[k] == xlid &&
+                  (comp_groups[g].mlayer_ids[k] < 0 ||
+                   comp_groups[g].mlayer_ids[k] == img->mlayer_id)) {
                 gidx = g;
                 break;
               }
@@ -1549,23 +2160,35 @@ static int main_loop(int argc, const char **argv_) {
             unsigned int cw = img->d_w;
             unsigned int ch = img->d_h;
             // Prefer atlas info from decoder, then JSON config
-            if (dec_atlas_info.atlas_width > 0 &&
-                dec_atlas_info.atlas_height > 0) {
-              cw = (unsigned int)dec_atlas_info.atlas_width;
-              ch = (unsigned int)dec_atlas_info.atlas_height;
+            const avm_atlas_info_t *xl_atlas =
+                (xlid >= 0 && xlid < MAX_NUM_XLAYERS && xlayer_atlas_valid[xlid])
+                    ? &xlayer_atlas[xlid]
+                    : NULL;
+            if (xl_atlas && xl_atlas->atlas_width > 0 &&
+                xl_atlas->atlas_height > 0) {
+              cw = (unsigned int)xl_atlas->atlas_width;
+              ch = (unsigned int)xl_atlas->atlas_height;
             } else if (xlayer_cfg.atlas_width > 0 &&
                        xlayer_cfg.atlas_height > 0) {
               cw = (unsigned int)xlayer_cfg.atlas_width;
               ch = (unsigned int)xlayer_cfg.atlas_height;
             }
-            cg->max_bit_depth = img->bit_depth;
-            cg->canvas = avm_img_alloc(NULL, img->fmt, cw, ch, 32);
+            // The canvas takes the highest bit depth of the group's layers when
+            // the LCR signals it for all of them, otherwise the bit depth of
+            // the first frame placed.
+            unsigned int canvas_depth = img->bit_depth;
+            if (cg->lcr_bit_depth > canvas_depth)
+              canvas_depth = cg->lcr_bit_depth;
+            avm_img_fmt_t canvas_fmt = img->fmt;
+            if (canvas_depth > 8)
+              canvas_fmt = (avm_img_fmt_t)(canvas_fmt | AVM_IMG_FMT_HIGHBITDEPTH);
+            cg->canvas = avm_img_alloc(NULL, canvas_fmt, cw, ch, 32);
             if (!cg->canvas) {
               die("Error: failed to allocate composite canvas %ux%u for "
                   "group %d [%s]\n",
                   cw, ch, gidx, cg->label);
             }
-            cg->canvas->bit_depth = img->bit_depth;
+            cg->canvas->bit_depth = canvas_depth;
             cg->canvas->monochrome = img->monochrome;
             cg->canvas->csp = img->csp;
             cg->canvas->range = img->range;
@@ -1587,22 +2210,52 @@ static int main_loop(int argc, const char **argv_) {
                       "output (--all-layers --num-streams) instead.\n",
                       gidx, cg->label);
             }
-            // Fall through to normal output path (don't continue)
+            // Fall through to normal output path (don't continue). That path
+            // writes to the main output file, which may not exist yet.
+            if (!outfile && !noblit && single_file && !do_md5 &&
+                num_streams == 1)
+              outfile = open_outfile(outfile_name);
           } else {
             // Handle bit-depth mismatch: promote to highest
             unsigned int canvas_bd = cg->canvas->bit_depth;
             unsigned int frame_bd = img->bit_depth;
-            if (frame_bd > cg->max_bit_depth) cg->max_bit_depth = frame_bd;
 
             // Get atlas position for this xlayer.
             // Try decoder atlas info first, then JSON config fallback.
             int pos_x = 0, pos_y = 0;
+            int seg_w = 0, seg_h = 0;
             int found_pos = 0;
-            if (dec_atlas_info.num_segments > 0) {
-              for (int s = 0; s < dec_atlas_info.num_segments; s++) {
-                if (dec_atlas_info.segments[s].xlayer_id == xlid) {
-                  pos_x = dec_atlas_info.segments[s].pos_x;
-                  pos_y = dec_atlas_info.segments[s].pos_y;
+            const avm_atlas_info_t *pos_atlas =
+                (xlid >= 0 && xlid < MAX_NUM_XLAYERS && xlayer_atlas_valid[xlid])
+                    ? &xlayer_atlas[xlid]
+                    : NULL;
+            // The atlas segment of this embedded layer, given by its LCR
+            // (lcr_layer_atlas_segment_id, or lcr_xlayer_atlas_segment_id
+            // when the LCR has no embedded layer info); -1 if there is none.
+            int want_seg = -1;
+            for (int xe = 0; xe < lcr_all->num_xlayers; xe++) {
+              const avm_xlayer_layer_info_t *xi = &lcr_all->xlayers[xe];
+              if (xi->xlayer_id != xlid) continue;
+              const int ml = img->mlayer_id;
+              if (ml >= 0 && ml < AVM_LCR_MAX_MLAYERS &&
+                  xi->mlayers[ml].present &&
+                  xi->mlayers[ml].atlas_segment_id >= 0)
+                want_seg = xi->mlayers[ml].atlas_segment_id;
+              else if (xi->xlayer_atlas_segment_id >= 0)
+                want_seg = xi->xlayer_atlas_segment_id;
+              break;
+            }
+            if (pos_atlas && pos_atlas->num_segments > 0) {
+              for (int s = 0; s < pos_atlas->num_segments; s++) {
+                // By the LCR's segment id when there is one, else by the
+                // extended layer id.
+                if (want_seg >= 0 ? pos_atlas->segments[s].segment_id ==
+                                        want_seg
+                                  : pos_atlas->segments[s].xlayer_id == xlid) {
+                  pos_x = pos_atlas->segments[s].pos_x;
+                  pos_y = pos_atlas->segments[s].pos_y;
+                  seg_w = pos_atlas->segments[s].width;
+                  seg_h = pos_atlas->segments[s].height;
                   found_pos = 1;
                   break;
                 }
@@ -1621,21 +2274,58 @@ static int main_loop(int argc, const char **argv_) {
                 }
               }
             }
+            // The atlas gives the size of the segment: resample a frame of
+            // another size to it, as the Annex D path does.
+            avm_image_t *resampled = NULL;
+            const avm_image_t *src_img = img;
+            if (seg_w > 0 && seg_h > 0 &&
+                ((int)img->d_w != seg_w || (int)img->d_h != seg_h)) {
+              resampled = atlas_resample_image(img, seg_w, seg_h);
+              if (resampled) {
+                src_img = resampled;
+                if (!cg->resample_warned) {
+                  cg->resample_warned = 1;
+                  fprintf(stderr,
+                          "Warning: group %d [%s]: xlayer %d frame %ux%u is "
+                          "resampled to its %dx%d atlas segment.\n",
+                          gidx, cg->label, xlid, img->d_w, img->d_h, seg_w,
+                          seg_h);
+                }
+              }
+            }
             int canvas_bps =
                 (cg->canvas->fmt & AVM_IMG_FMT_HIGHBITDEPTH) ? 2 : 1;
-            int frame_bps = (img->fmt & AVM_IMG_FMT_HIGHBITDEPTH) ? 2 : 1;
+            int frame_bps = (src_img->fmt & AVM_IMG_FMT_HIGHBITDEPTH) ? 2 : 1;
             int shift = (int)canvas_bd - (int)frame_bd;
 
+            int clipped = 0;
             for (int p = 0; p < 3; p++) {
               int px = pos_x, py = pos_y;
-              unsigned int pw = img->d_w, ph = img->d_h;
+              unsigned int pw = src_img->d_w, ph = src_img->d_h;
               if (p > 0) {
-                px >>= (int)img->x_chroma_shift;
-                py >>= (int)img->y_chroma_shift;
-                pw >>= img->x_chroma_shift;
-                ph >>= img->y_chroma_shift;
+                px >>= (int)src_img->x_chroma_shift;
+                py >>= (int)src_img->y_chroma_shift;
+                pw >>= src_img->x_chroma_shift;
+                ph >>= src_img->y_chroma_shift;
               }
-              const unsigned char *src_row = img->planes[p];
+              // Clip to the canvas, as in the Annex D spatial mapping: only the
+              // part of the frame that falls inside the canvas is written. A
+              // frame that starts outside the canvas is not written at all.
+              const int cw_p = avm_img_plane_width(cg->canvas, p);
+              const int ch_p = avm_img_plane_height(cg->canvas, p);
+              if (px < 0 || py < 0 || px >= cw_p || py >= ch_p) {
+                clipped = 1;
+                continue;
+              }
+              if (pw > (unsigned int)(cw_p - px)) {
+                pw = (unsigned int)(cw_p - px);
+                clipped = 1;
+              }
+              if (ph > (unsigned int)(ch_p - py)) {
+                ph = (unsigned int)(ch_p - py);
+                clipped = 1;
+              }
+              const unsigned char *src_row = src_img->planes[p];
               unsigned char *dst_row = cg->canvas->planes[p] +
                                        py * cg->canvas->stride[p] +
                                        px * canvas_bps;
@@ -1645,64 +2335,74 @@ static int main_loop(int argc, const char **argv_) {
                 unsigned int row_bytes = pw * (unsigned int)canvas_bps;
                 for (unsigned int row = 0; row < ph; row++) {
                   memcpy(dst_row, src_row, row_bytes);
-                  src_row += img->stride[p];
-                  dst_row += cg->canvas->stride[p];
-                }
-              } else if (canvas_bps == 2 && frame_bps == 2 && shift > 0) {
-                // Both 16-bit, canvas higher: shift up
-                for (unsigned int row = 0; row < ph; row++) {
-                  const uint16_t *s = (const uint16_t *)src_row;
-                  uint16_t *d = (uint16_t *)dst_row;
-                  for (unsigned int col = 0; col < pw; col++)
-                    d[col] = (uint16_t)(s[col] << shift);
-                  src_row += img->stride[p];
-                  dst_row += cg->canvas->stride[p];
-                }
-              } else if (canvas_bps == 2 && frame_bps == 1) {
-                // 8-bit frame into 16-bit canvas
-                int total_shift = (int)canvas_bd - 8;
-                for (unsigned int row = 0; row < ph; row++) {
-                  uint16_t *d = (uint16_t *)dst_row;
-                  for (unsigned int col = 0; col < pw; col++)
-                    d[col] =
-                        (uint16_t)((unsigned int)src_row[col] << total_shift);
-                  src_row += img->stride[p];
+                  src_row += src_img->stride[p];
                   dst_row += cg->canvas->stride[p];
                 }
               } else {
-                // Fallback: direct copy (same bps, shift <= 0 = truncate)
-                unsigned int row_bytes = pw * (unsigned int)frame_bps;
-                if ((unsigned int)canvas_bps < (unsigned int)frame_bps)
-                  row_bytes = pw * (unsigned int)canvas_bps;
+                // Different bit depth or sample size.
+                const unsigned int max_val = (1u << canvas_bd) - 1;
                 for (unsigned int row = 0; row < ph; row++) {
-                  memcpy(dst_row, src_row, row_bytes);
-                  src_row += img->stride[p];
+                  convert_row(src_row, frame_bps, dst_row, canvas_bps, pw,
+                              shift, max_val);
+                  src_row += src_img->stride[p];
                   dst_row += cg->canvas->stride[p];
                 }
               }
             }
 
+            if (shift < 0 && !cg->depth_warned) {
+              cg->depth_warned = 1;
+              fprintf(stderr,
+                      "Warning: group %d [%s]: xlayer %d frame has bit depth %u, "
+                      "deeper than the %u-bit canvas; it is scaled down with "
+                      "rounding.\n",
+                      gidx, cg->label, xlid, frame_bd, canvas_bd);
+            }
+            if (clipped && !cg->clip_warned) {
+              cg->clip_warned = 1;
+              fprintf(stderr,
+                      "Warning: group %d [%s]: xlayer %d frame %ux%u at (%d,%d) "
+                      "does not fit in the %ux%u canvas; the part outside the "
+                      "canvas is not written.\n",
+                      gidx, cg->label, xlid, src_img->d_w, src_img->d_h, pos_x, pos_y,
+                      cg->canvas->d_w, cg->canvas->d_h);
+            }
+
+            if (resampled) avm_img_free(resampled);
+
             // Output composite when all xlayers for this group are placed
             cg->layers_placed++;
-            if (cg->layers_placed >= cg->num_xlayers) {
+            if (cg->layers_placed >= cg->num_layers) {
               cg->layers_placed = 0;
               cg->frame_count++;
               FILE *cg_out = cg->outfile_cg;
-              if (cg_out && single_file) {
+              if ((cg_out || do_md5) && single_file) {
                 avm_image_t *cimg = cg->canvas;
                 int num_planes_out = (opt_raw && cimg->monochrome) ? 1 : 3;
                 if (use_y4m) {
                   char y4m_buf[Y4M_BUFFER_SIZE] = { 0 };
+                  size_t len;
                   if (cg->frame_count == 1) {
-                    y4m_write_file_header(
+                    len = y4m_write_file_header(
                         y4m_buf, sizeof(y4m_buf), cimg->d_w, cimg->d_h,
                         &avm_input_ctx.framerate, cimg->monochrome, cimg->csp,
                         cimg->fmt, cimg->bit_depth, cimg->range);
-                    fputs(y4m_buf, cg_out);
+                    if (do_md5)
+                      MD5Update(&cg->md5, (md5byte *)y4m_buf,
+                                (unsigned int)len);
+                    else
+                      fputs(y4m_buf, cg_out);
                   }
-                  y4m_write_frame_header(y4m_buf, sizeof(y4m_buf));
-                  fputs(y4m_buf, cg_out);
-                  y4m_write_image_file(cimg, planes, cg_out);
+                  len = y4m_write_frame_header(y4m_buf, sizeof(y4m_buf));
+                  if (do_md5) {
+                    MD5Update(&cg->md5, (md5byte *)y4m_buf, (unsigned int)len);
+                    y4m_update_image_md5(cimg, planes, &cg->md5);
+                  } else {
+                    fputs(y4m_buf, cg_out);
+                    y4m_write_image_file(cimg, planes, cg_out);
+                  }
+                } else if (do_md5) {
+                  raw_update_image_md5(cimg, planes, num_planes_out, &cg->md5);
                 } else {
                   raw_write_image_file(cimg, planes, num_planes_out, cg_out);
                 }
@@ -1790,6 +2490,25 @@ static int main_loop(int argc, const char **argv_) {
 
         avm_input_ctx.width = img->d_w;
         avm_input_ctx.height = img->d_h;
+        if (atlas_composite && single_file) {
+          if (out_w == 0) {
+            out_w = img->d_w;
+            out_h = img->d_h;
+            out_bd = img->bit_depth;
+            out_fmt = (int)img->fmt;
+            out_mono = img->monochrome;
+          } else if (!warned_out_format &&
+                     (img->d_w != out_w || img->d_h != out_h ||
+                      img->bit_depth != out_bd || (int)img->fmt != out_fmt ||
+                      img->monochrome != out_mono)) {
+            warned_out_format = 1;
+            fprintf(stderr,
+                    "Warning: a frame is %ux%u (bit depth %u) but the first "
+                    "frame written is %ux%u (bit depth %u); the output file "
+                    "keeps the header of the first one.\n",
+                    img->d_w, img->d_h, img->bit_depth, out_w, out_h, out_bd);
+          }
+        }
 
         int num_planes = (opt_raw && img->monochrome) ? 1 : 3;
         int xlayer_id = 0;
@@ -1961,10 +2680,20 @@ static int main_loop(int argc, const char **argv_) {
     fprintf(stderr, "\n");
   }
 
+  // No multistream atlas with an MSDO and no LCR was ever found: nothing was
+  // composed and the frames were written as they are.
+  if (atlas_composite && !comp_groups_built && !annexd_used) {
+    fprintf(stderr,
+            "Warning: no LCR info and no multistream atlas with an MSDO in the "
+            "bitstream, atlas composite disabled. Per-layer output was "
+            "written.\n");
+    atlas_composite = 0;
+  }
+
   // Output summary report
   if (!noblit && outfile_pattern && strcmp(outfile_pattern, "-") != 0) {
     fprintf(stderr, "\nDecode complete:\n");
-    if (atlas_composite && comp_groups_built) {
+    if (atlas_composite && comp_groups_built && !annexd_mode) {
       for (int g = 0; g < num_comp_groups; g++) {
         fprintf(stderr, "  Output: %s (%d frames)\n", comp_groups[g].label,
                 comp_groups[g].frame_count);
@@ -1979,8 +2708,14 @@ static int main_loop(int argc, const char **argv_) {
     } else {
       fprintf(stderr, "  Output: %s (%d frames)\n", outfile_name, frame_out);
     }
-    if (total_decode_errors > 0) {
-      fprintf(stderr, "  Errors: %d\n", total_decode_errors);
+    if (annexd.failed_tus > 0) {
+      fprintf(stderr,
+              "  Composition failures: %d temporal unit(s) not composed\n",
+              annexd.failed_tus);
+    }
+    if (total_decode_errors + annexd.failed_tus > 0) {
+      fprintf(stderr, "  Errors: %d\n",
+              total_decode_errors + annexd.failed_tus);
     } else {
       fprintf(stderr, "  Errors: 0\n");
     }
@@ -1988,6 +2723,9 @@ static int main_loop(int argc, const char **argv_) {
 
   if (frames_corrupted) {
     fprintf(stderr, "WARNING: %d frames corrupted.\n", frames_corrupted);
+  } else if (annexd.failed_tus > 0) {
+    fprintf(stderr, "Error: %d temporal unit(s) could not be composed.\n",
+            annexd.failed_tus);
   } else {
     ret = EXIT_SUCCESS;
   }
@@ -2018,20 +2756,35 @@ fail2:
           fclose(outfile_substream[sub]);
         }
       }
-      MD5Final(md5_digest, &md5_ctx);
-      if (strcmp("-", outfile_name) != 0) {
-        FILE *outfile_md5 = open_outfile(outfile_name);
-        fprint_md5(outfile_md5, md5_digest);
-        fclose(outfile_md5);
+      // With --atlas-composite, print one hash per composite group (of what its
+      // file would contain) and no hash file. The main hash is only printed if
+      // frames of a group with mixed chroma formats went to the normal output.
+      int print_main_md5 = 1;
+      if (comp_groups) {
+        print_main_md5 = 0;
+        for (int g = 0; g < num_comp_groups; g++) {
+          unsigned char group_digest[16];
+          MD5Final(group_digest, &comp_groups[g].md5);
+          print_md5(group_digest, comp_groups[g].file_name);
+          if (comp_groups[g].mixed_chroma) print_main_md5 = 1;
+        }
       }
-      print_md5(md5_digest, outfile_name);
+      MD5Final(md5_digest, &md5_ctx);
+      if (print_main_md5) {
+        if (strcmp("-", outfile_name) != 0) {
+          FILE *outfile_md5 = open_outfile(outfile_name);
+          fprint_md5(outfile_md5, md5_digest);
+          fclose(outfile_md5);
+        }
+        print_md5(md5_digest, outfile_name);
+      }
     } else {
       if (num_streams > 1) {
         for (int sub = 0; sub < num_streams; sub++) {
           fclose(outfile_substream[sub]);
         }
       } else {
-        if (outfile != stdout) fclose(outfile);
+        if (outfile && outfile != stdout) fclose(outfile);
       }
     }
   }
@@ -2047,6 +2800,13 @@ fail2:
 
   if (scaled_img) avm_img_free(scaled_img);
   if (img_shifted) avm_img_free(img_shifted);
+  free(xlayer_atlas);
+  free(lcr_all);
+  if (annexd.canvas) avm_img_free(annexd.canvas);
+  for (int xl = 0; xl < MAX_NUM_XLAYERS; xl++) {
+    if (annexd.last[xl]) avm_img_free(annexd.last[xl]);
+    if (annexd.tu_img[xl]) avm_img_free(annexd.tu_img[xl]);
+  }
   if (comp_groups) {
     for (int g = 0; g < num_comp_groups; g++) {
       if (comp_groups[g].canvas) avm_img_free(comp_groups[g].canvas);

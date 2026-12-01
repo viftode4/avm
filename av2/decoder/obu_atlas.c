@@ -11,6 +11,8 @@
  */
 
 #include <assert.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "config/avm_config.h"
 #include "avm_dsp/bitreader_buffer.h"
@@ -190,6 +192,9 @@ static uint32_t read_ats_multistream_alpha_atlas_info(
 
   ats_basic_info->AtlasWidth = ats_basic_info->ats_atlas_width;
   ats_basic_info->AtlasHeight = ats_basic_info->ats_atlas_height;
+  // The multistream modes carry ats_msi_input_stream_id for every segment (no
+  // presence bit), so record that the stream ids are present.
+  ats_basic_info->ats_stream_id_present = 1;
   ats_basic_info->ats_alpha_segments_present_flag = avm_rb_read_bit(rb);
 
   ats_basic_info->ats_background_info_present_flag = avm_rb_read_bit(rb);
@@ -229,6 +234,8 @@ static uint32_t read_ats_multistream_atlas_info(
 
   ats_basic_info->AtlasWidth = ats_basic_info->ats_atlas_width;
   ats_basic_info->AtlasHeight = ats_basic_info->ats_atlas_height;
+  // As above: ats_msi_input_stream_id is always present in this mode.
+  ats_basic_info->ats_stream_id_present = 1;
 
   ats_basic_info->ats_background_info_present_flag = avm_rb_read_bit(rb);
   if (ats_basic_info->ats_background_info_present_flag == 1) {
@@ -262,6 +269,8 @@ uint32_t av2_read_atlas_segment_info_obu(struct AV2Decoder *pbi,
       break;
     }
   }
+  // An atlas segment OBU with the same xlayer and atlas_segment_id as a stored
+  // one replaces it.
   if (atlas_pos != -1) {
     atlas_params = &pbi->atlas_list[obu_xLayer_id][atlas_pos];
   } else {
