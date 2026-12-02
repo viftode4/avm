@@ -1,5 +1,5 @@
 name: tsan-wedge
-on: workflow_dispatch
+on: [push, workflow_dispatch]
 jobs:
   tsan:
     runs-on: ubuntu-latest
