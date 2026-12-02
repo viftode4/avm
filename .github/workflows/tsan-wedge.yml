@@ -18,7 +18,9 @@ jobs:
       - name: add test from PR 5415
         run: |
           git fetch --depth 1 https://github.com/AOMediaCodec/avm pull/5415/head
-          git checkout FETCH_HEAD -- test/test.cmake test/wedge_mask_race_test.cc
+          git checkout FETCH_HEAD -- test/wedge_mask_race_test.cc
+          sed -i 's|"${AVM_ROOT}/test/ethread_test.cc")|"${AVM_ROOT}/test/ethread_test.cc"\n           "${AVM_ROOT}/test/wedge_mask_race_test.cc")|' test/test.cmake
+          grep -n wedge_mask test/test.cmake
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake yasm
       - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSANITIZE=thread -DCONFIG_TENSORFLOW_LITE=0 -DCONFIG_ML_PART_SPLIT=0 -DCONFIG_DIP_EXT_PRUNING=0
       - run: ninja -C build test_libavm
