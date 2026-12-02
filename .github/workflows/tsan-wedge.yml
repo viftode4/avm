@@ -1,0 +1,25 @@
+name: tsan-wedge
+on: workflow_dispatch
+jobs:
+  tsan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fix: [with, without]
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: fix-wedge-mask-race }
+      - name: baseline (drop fix)
+        if: matrix.fix == 'without'
+        run: |
+          git fetch --depth 1 https://github.com/AOMediaCodec/avm main
+          git checkout FETCH_HEAD -- av2/common/reconinter.c
+      - name: add test from PR 5415
+        run: |
+          git fetch --depth 1 https://github.com/AOMediaCodec/avm pull/5415/head
+          git checkout FETCH_HEAD -- test/test.cmake test/wedge_mask_race_test.cc
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake yasm
+      - run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSANITIZE=thread -DCONFIG_TENSORFLOW_LITE=0 -DCONFIG_ML_PART_SPLIT=0 -DCONFIG_DIP_EXT_PRUNING=0
+      - run: ninja -C build test_libavm
+      - run: build/test_libavm --gtest_filter='*WedgeMaskRaceTest*'
